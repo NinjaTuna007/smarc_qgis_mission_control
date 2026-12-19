@@ -52,6 +52,9 @@ class MissionDocument(QObject):
 
     # TODO: not very precise
     missionChanged = pyqtSignal()
+    # About to drop edits not yet committed, for a reason other than our own discard:
+    # QGIS quit, Project > New or Open.
+    editsAboutToBeDropped = pyqtSignal()
 
     beforeTaskAdded = pyqtSignal(UUID, int)
     taskAdded = pyqtSignal(UUID, int)
@@ -79,6 +82,8 @@ class MissionDocument(QObject):
     index: MissionIndex
     layerBridge: MissionLayerBridge
     _keepalive_undo: list[MissionUndoCommand]
+    # Set while stopEditing rolls back, so that discard does not raise editsAboutToBeDropped.
+    _discarding: bool
 
     def __init__(self, plan: MissionPlan, path: str | Path,
                  parent: QObject | None = None):
@@ -93,6 +98,8 @@ class MissionDocument(QObject):
         # editing. The plan keeps the edits made so far.
         self.layerBridge.beforeWaypointLayerDeleted.connect(self._leaveEditMode)
         self._keepalive_undo = []
+        self._discarding = False
+        self.layerBridge.waypointLayer.beforeRollBack.connect(self._onBeforeRollBack)
 
     def isModified(self) -> bool:
         return (self.layerBridge.waypointLayer.isEditable()
@@ -108,8 +115,25 @@ class MissionDocument(QObject):
         if commit:
             self.layerBridge.waypointLayer.commitChanges()
         else:
-            self.layerBridge.waypointLayer.rollBack()
+            self._discarding = True
+            try:
+                self.layerBridge.waypointLayer.rollBack()
+            finally:
+                self._discarding = False
         self._leaveEditMode()
+
+    def commitKeepEditing(self) -> None:
+        """Commit the edits and stay in edit mode.
+
+        Safe inside editsAboutToBeDropped: QGIS's rollback goes on after it, using the
+        layer's edit buffer, which a commit that stops editing (or a discard) would delete.
+        The commit leaves that rollback nothing to drop.
+        """
+        self.layerBridge.waypointLayer.commitChanges(False)
+
+    def _onBeforeRollBack(self) -> None:
+        if not self._discarding and self.isModified():
+            self.editsAboutToBeDropped.emit()
 
     def _leaveEditMode(self) -> None:
         # Drop keepalive command references

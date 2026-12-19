@@ -189,6 +189,7 @@ class MissionControlDockWidget(QgsDockWidget):
 
     @pyqtSlot(MissionDocument)
     def onMissionLoaded(self, doc: MissionDocument):
+        doc.editsAboutToBeDropped.connect(lambda doc=doc: self._askBeforeQgisRollBack(doc))
         # TODO: filename as name in combo box
         box = self.ui.missionPlanComboBox
         if box.count() and box.itemData(0) is None:
@@ -216,37 +217,50 @@ class MissionControlDockWidget(QgsDockWidget):
         if checked:
             # Start editing
             doc.startEditing()
-        else:
-            # Make sure any pending input field changes are properly recognized
-            self._missionContext.prepareToFinishEditing()
+            return
 
-            if doc.isModified():
-                box = QMessageBox(self)
-                box.setIcon(QMessageBox.Question)
-                box.setWindowTitle("Mission plan modified")
-                box.setText("Commit changes to mission plan?")
+        # Make sure any pending input field changes are properly recognized
+        self._missionContext.prepareToFinishEditing()
+        if not doc.isModified():
+            doc.stopEditing(commit = False)
+            return
+        commit = self._askToCommit(doc, allowCancel=True)
+        if commit is None:
+            # User changed their mind. The mission is still in edit mode, so no
+            # editModeChanged comes to check the button again.
+            self.ui.buttonEditMissionPlan.setChecked(True)
+            return
+        doc.stopEditing(commit = commit)
 
-                commitButton = box.addButton("Commit", QMessageBox.AcceptRole)
-                discardButton = box.addButton(QMessageBox.Discard)
-                cancelButton = box.addButton(QMessageBox.Cancel)
+    def _askToCommit(self, doc: MissionDocument, allowCancel: bool) -> bool | None:
+        """Ask whether to commit the mission's edits: True to commit, False to discard,
+        None when the user cancels (only offered with allowCancel)."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("Mission plan modified")
+        box.setText(f'Commit changes to mission plan "{doc.path.stem}"?')
+        box.setInformativeText(f"Committing writes them to {doc.path.name}.")
+        commitButton = box.addButton("Commit", QMessageBox.AcceptRole)
+        discardButton = box.addButton(QMessageBox.Discard)
+        if allowCancel:
+            box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(commitButton)
 
-                box.setDefaultButton(commitButton)
+        box.exec()
+        reply = box.clickedButton()
+        if reply is commitButton:
+            return True
+        if reply is discardButton or not allowCancel:
+            # Without Cancel, closing the box is a discard.
+            return False
+        return None
 
-                box.exec()
-                reply = box.clickedButton()
-
-                if reply is commitButton:
-                    doc.stopEditing(commit = True)
-                elif reply is discardButton:
-                    doc.stopEditing(commit = False)
-                else:
-                    # User changed their mind. The mission is still in edit mode, so no
-                    # editModeChanged comes to check the button again.
-                    self.ui.buttonEditMissionPlan.setChecked(True)
-                    return
-            else:
-                # No changes anyways
-                doc.stopEditing(commit = False)
+    def _askBeforeQgisRollBack(self, doc: MissionDocument) -> None:
+        # QGIS drops the edits right after this (quit, Project > New or Open) and nothing
+        # can stop it, so the box has no Cancel. The commit writes the file.
+        self._missionContext.prepareToFinishEditing()
+        if self._askToCommit(doc, allowCancel=False):
+            doc.commitKeepEditing()
 
     @pyqtSlot(bool)
     def onEditModeChanged(self, editMode: bool):
